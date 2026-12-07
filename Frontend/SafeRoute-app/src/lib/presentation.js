@@ -15,6 +15,27 @@ export const MODEL_OPTIONS = [
 export const ROUTE_COLOR = '#0879f9'
 export const ALTERNATIVE_COLOR = '#334155'
 
+export function routeTitle(kind, route, reference) {
+  if (kind === 'fast') return 'Más corta'
+  if (route.mode === 'drive' && route.risk_used_for_routing === false) return 'Distancia y tráfico'
+  return route.risk_total < reference?.risk_total ? 'Menor riesgo estimado' : 'Alternativa'
+}
+
+// La ausencia de observaciones nunca se presenta como tráfico fluido.
+export function trafficPresentation(route) {
+  if (route.mode !== 'drive') return null
+  const states = (route.segments ?? []).filter((segment) => segment.traffic_known)
+    .map((segment) => segment.traffic_state)
+    .filter((state) => ['NORMAL', 'SLOW', 'TRAFFIC_JAM'].includes(state))
+  if (!route.traffic?.enabled || !states.length) return { state: 'unknown', label: 'Sin datos disponibles' }
+  const state = states.includes('TRAFFIC_JAM') ? 'jam' : states.includes('SLOW') ? 'slow' : 'normal'
+  return {
+    state,
+    label: { jam: 'Congestión alta', slow: 'Tráfico lento', normal: 'Fluido en tramos observados' }[state],
+    coverage: Math.round((route.traffic.coverage_fraction ?? 0) * 100),
+  }
+}
+
 // Presenta el mes de predicción en español sin desplazarlo por la zona horaria del equipo.
 export function formatPeriod(period) {
   if (!/^\d{4}-\d{2}$/.test(period ?? '')) return 'No disponible'

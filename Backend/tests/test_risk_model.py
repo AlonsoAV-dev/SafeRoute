@@ -45,9 +45,21 @@ class RiskModelTests(unittest.TestCase):
         self.assertGreater(max(values), min(values))
 
     def test_route_risk_does_not_change_with_day_or_shift(self):
-        morning = self.model.predict_point(-12.04, -77.04, "manana")
-        night = self.model.predict_point(-12.04, -77.04, "noche")
+        # El ruteo consume predicciones exportadas; los registros históricos
+        # solos no constituyen una predicción de aprendizaje automático.
+        with TemporaryDirectory() as directory:
+            model_dir = Path(directory)
+            (model_dir / "predicciones_tramos.csv").write_text(
+                "tramo_id,latitud,longitud,riesgo_score,nivel_riesgo\n"
+                "OSM-1-2-10,-12.04,-77.04,0.82,alto\n", encoding="utf-8")
+            model = RiskModel(self.model.records, model_dir=model_dir)
+            morning = model.predict_point(-12.04, -77.04, "manana")
+            night = model.predict_point(-12.04, -77.04, "noche")
         self.assertEqual(morning, night)
+
+    def test_missing_exports_do_not_invent_predictions_from_historical_counts(self):
+        with self.assertRaises(ValueError):
+            self.model.predict_point(-12.04, -77.04)
 
     def test_model_exposes_no_cluster_zones(self):
         self.assertEqual(self.model.get_segment_count(), 0)

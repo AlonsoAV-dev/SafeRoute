@@ -14,19 +14,29 @@ import 'leaflet.heat'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   BrainCircuit,
+  CarFront,
+  Check,
   Crosshair,
   Filter,
+  Footprints,
   History,
   Layers3,
   Moon,
   RotateCcw,
+  Route,
   Sun,
+  TrafficCone,
+  TriangleAlert,
   X,
 } from 'lucide-react'
 import { ALTERNATIVE_COLOR, RISK_LEVELS, ROUTE_COLOR, escapeHtml } from '../lib/presentation'
 import RiskSurfaceLayer from './RiskSurfaceLayer'
 
 const baseTiles = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png'
+const TRAFFIC_STYLES = {
+  TRAFFIC_JAM: { color: '#dc2626', label: 'Congestión alta' },
+  SLOW: { color: '#f59e0b', label: 'Tráfico lento' },
+}
 // Ajusta el encuadre cuando se solicita enfocar la ruta, preservando después el zoom elegido por el usuario.
 function FitRoute({ route, resultsOpen, focusRequest }) {
   const map = useMap()
@@ -36,9 +46,11 @@ function FitRoute({ route, resultsOpen, focusRequest }) {
     lastFocusRequest.current = focusRequest
     const card = map.getContainer().closest('.map-stage')?.querySelector('.results-area')
     const floatingCard = card && window.matchMedia('(min-width: 1025px)').matches
+    const legend = map.getContainer().closest('.map-stage')?.querySelector('.map-legend')
+    const bottomPadding = Math.max(56, Math.min((legend?.offsetHeight ?? 0) + 44, map.getSize().y * .55))
     map.fitBounds(route, {
       paddingTopLeft: [48, 76],
-      paddingBottomRight: [floatingCard ? card.offsetWidth + 36 : 42, 48],
+      paddingBottomRight: [floatingCard ? card.offsetWidth + 36 : 42, bottomPadding],
     })
   }, [map, route, resultsOpen, focusRequest])
   return null
@@ -168,22 +180,38 @@ function MapViewportReporter({ onBoundsChange }) {
 }
 
 // Dibuja la geometría de las rutas con sus estilos y la información de riesgo de cada tramo.
-function RouteLines({ positions, segments, color, title, dashed, comparing, modelName }) {
+function RouteLines({ positions, segments, color, title, walking }) {
   if (positions.length < 2) return null
+  const pattern = walking ? '0 16' : undefined
   return <>
-    <Polyline positions={positions} pathOptions={{ color: '#ffffff', weight: dashed ? 7 : 10, opacity: .92, lineCap: 'round', lineJoin: 'round' }} interactive={false} />
-    <Polyline positions={positions} pathOptions={{ color, weight: dashed ? 4 : 7,
-      dashArray: dashed ? '10 8' : undefined, opacity: dashed ? .9 : 1, lineCap: 'round', lineJoin: 'round' }}
+    <Polyline positions={positions} pathOptions={{ color: '#ffffff', weight: 10, dashArray: pattern,
+      opacity: 1, lineCap: 'round', lineJoin: 'round' }} interactive={false} />
+    <Polyline positions={positions} pathOptions={{ color, weight: 6, dashArray: pattern,
+      opacity: 1, lineCap: 'round', lineJoin: 'round' }}
       interactive={!segments.length}>{!segments.length && <Tooltip sticky>{title}</Tooltip>}</Polyline>
     {segments.length ? segments.map((segment) => <Polyline key={`${segment.id_segmento}-${segment.orden}`}
       positions={segment.positions} pathOptions={{ color, weight: 10, opacity: 0 }}>
       <Tooltip sticky><strong>{title}</strong><br />
-        Mapa · máximo {(segment.riesgo_mapa_maximo * 100).toFixed(1)} / 100 · promedio {(segment.riesgo_segmento_normalizado * 100).toFixed(1)} / 100<br />
-        Rojo: {(segment.metros_rojos ?? 0).toFixed(0)} m · Naranja: {(segment.metros_naranjas ?? 0).toFixed(0)} m<br />
-        {modelName} · Mensual{segment.compartido && comparing ? ' · Tramo compartido' : ''}
+        Riesgo estimado del tramo: {(segment.riesgo_segmento_normalizado * 100).toFixed(0)}/100
       </Tooltip>
     </Polyline>) : null}
   </>
+}
+
+function LineSample({ walking = false, color = ROUTE_COLOR }) {
+  return <svg width="48" height="16" viewBox="0 0 48 16" aria-hidden="true">
+    <line x1="4" y1="8" x2="44" y2="8" stroke={color} strokeWidth="5" strokeLinecap="round"
+      strokeDasharray={walking ? '0 10' : undefined} />
+  </svg>
+}
+
+// React Leaflet aplica style al crear el Pane; actualizar el orden al seleccionar.
+function RoutePane({ name, selected, children }) {
+  const pane = useRef(null)
+  useEffect(() => {
+    if (pane.current) pane.current.style.zIndex = selected ? '450' : '440'
+  }, [selected])
+  return <Pane name={name} ref={pane} style={{ zIndex: selected ? 450 : 440 }}>{children}</Pane>
 }
 
 function FilterSelect({ label, name, value, options, onChange }) {
@@ -218,6 +246,8 @@ function MapView({
   predictionCounts,
   onPredictionBoundsChange,
   modelName,
+  travelMode,
+  trafficLayer,
   crimeFilters,
   filterOptions,
   mapLayers,
@@ -228,10 +258,10 @@ function MapView({
   onResetFilters,
   safeRoutePositions,
   traditionalRoutePositions,
-  routePreference,
   safeSegments,
   traditionalSegments,
-  routeView,
+  routePreference,
+  recommendedLabel,
   routeFocusRequest,
   sameRoute,
   accessConnectors,
@@ -239,7 +269,15 @@ function MapView({
 }) {
   const [isDark, setIsDark] = useState(false)
   const [filtersOpen, setFiltersOpen] = useState(false)
+  const trafficSegments = useMemo(() => (trafficLayer?.segments ?? [])
+    .filter((segment) => TRAFFIC_STYLES[segment.state] && segment.coordinates?.length > 1)
+    .map((segment) => ({ ...segment, positions: segment.coordinates.map((point) => [point.lat, point.lng]) })), [trafficLayer])
+  const trafficEnabled = travelMode === 'drive' && (mapLayers.traffic ?? true)
+  const showTraffic = trafficEnabled && trafficLayer?.enabled && trafficSegments.length > 0
+  const trafficTime = trafficLayer?.fetched_at ? new Date(trafficLayer.fetched_at)
+    .toLocaleTimeString('es-PE', { hour: '2-digit', minute: '2-digit', timeZone: 'America/Lima' }) : null
   const recommended = safeRoutePositions
+  const recommendedTitle = `${sameRoute || routePreference === 'safe' ? 'Seleccionada' : 'Alternativa'} · ${recommendedLabel}`
   const alternative = traditionalRoutePositions
   const safeDetails = useMemo(() => (safeSegments ?? []).filter((segment) => segment.coordenadas?.length > 1)
     .map((segment) => ({ ...segment, positions: segment.coordenadas.map((point) => [point.lat, point.lng]) })), [safeSegments])
@@ -247,14 +285,12 @@ function MapView({
     .map((segment) => ({ ...segment, positions: segment.coordenadas.map((point) => [point.lat, point.lng]) })), [traditionalSegments])
   const recommendedDetails = safeDetails
   const alternativeDetails = fastDetails
-  const effectiveView = sameRoute ? 'both' : routeView
-  const showRecommended = effectiveView === 'both' || effectiveView === 'safe'
-  const showAlternative = !sameRoute && (effectiveView === 'both' || effectiveView === 'fast')
+  const recommendedSelected = sameRoute || routePreference === 'safe'
+  const walking = travelMode === 'walk'
   const fitPositions = useMemo(() => {
-    const positions = sameRoute ? safeRoutePositions : routeView === 'safe' ? safeRoutePositions
-      : routeView === 'fast' ? traditionalRoutePositions : [...safeRoutePositions, ...traditionalRoutePositions]
+    const positions = sameRoute ? safeRoutePositions : [...safeRoutePositions, ...traditionalRoutePositions]
     return positions.length > 1 ? [...(origin ? [origin] : []), ...positions, ...(destination ? [destination] : [])] : []
-  }, [safeRoutePositions, traditionalRoutePositions, routeView, sameRoute, origin?.[0], origin?.[1], destination?.[0], destination?.[1]])
+  }, [safeRoutePositions, traditionalRoutePositions, sameRoute, origin, destination])
   const originIcon = useMemo(
     () =>
       L.divIcon({
@@ -277,7 +313,7 @@ function MapView({
   )
 
   return (
-    <div className={`map-wrapper ${selectionMode ? 'is-selecting' : ''} ${isDark ? 'map-wrapper--dark' : ''}`}>
+    <div className={`map-wrapper ${selectionMode ? 'is-selecting' : ''} ${isDark ? 'map-wrapper--dark' : ''} ${showTraffic ? 'map-wrapper--traffic' : ''}`}>
       <MapContainer
         center={mapCenter}
         zoom={13}
@@ -304,17 +340,29 @@ function MapView({
 
         {origin && <Marker position={origin} icon={originIcon}><Tooltip permanent direction="right" offset={[13, -22]} className="endpoint-label"><strong>Inicio</strong><span>{originLabel || 'Punto de partida'}</span></Tooltip></Marker>}
         {destination && <Marker position={destination} icon={destinationIcon}><Tooltip permanent direction="right" offset={[13, -22]} className="endpoint-label"><strong>Destino</strong><span>{destinationLabel || 'Punto de llegada'}</span></Tooltip></Marker>}
-        <Pane name="alternative-route" style={{ zIndex: 440 }}>
-          {showAlternative && <RouteLines positions={alternative} segments={alternativeDetails} color={ALTERNATIVE_COLOR}
-            title="Ruta alternativa · Más corta" dashed comparing={showRecommended} modelName={modelName} />}
-        </Pane>
-        <Pane name="recommended-route" style={{ zIndex: 450 }}>
-          {showRecommended && <RouteLines positions={recommended} segments={recommendedDetails} color={ROUTE_COLOR}
-            title="Ruta recomendada · Menor riesgo" dashed={false} comparing={showAlternative} modelName={modelName} />}
+        <RoutePane name="alternative-route" selected={!recommendedSelected}>
+          {!sameRoute && <RouteLines positions={alternative} segments={alternativeDetails}
+            color={recommendedSelected ? ALTERNATIVE_COLOR : ROUTE_COLOR}
+            title={`${recommendedSelected ? 'Alternativa' : 'Seleccionada'} · Más corta`} walking={walking} />}
+        </RoutePane>
+        <RoutePane name="recommended-route" selected={recommendedSelected}>
+          <RouteLines positions={recommended} segments={recommendedDetails}
+            color={recommendedSelected ? ROUTE_COLOR : ALTERNATIVE_COLOR}
+            title={recommendedTitle} walking={walking} />
           {(accessConnectors ?? []).map((connection, index) => <Polyline key={`access-${index}`}
             positions={connection.map((point) => [point.lat, point.lng])}
             pathOptions={{ color: '#64748b', weight: 3, dashArray: '3 6' }}>
             <Tooltip sticky>Acceso a la red vial · Riesgo no evaluado</Tooltip>
+          </Polyline>)}
+        </RoutePane>
+        <Pane name="vehicle-traffic" style={{ zIndex: 430 }}>
+          {showTraffic && trafficSegments.map((segment, index) => <Polyline key={`traffic-${index}`}
+            positions={segment.positions}
+            pathOptions={{ color: TRAFFIC_STYLES[segment.state].color, weight: 14, opacity: .95,
+              lineCap: 'round', lineJoin: 'round' }}>
+            <Tooltip sticky><strong>{TRAFFIC_STYLES[segment.state].label}</strong><br />
+              Tráfico vehicular{trafficTime ? ` · ${trafficTime}` : ''}
+            </Tooltip>
           </Polyline>)}
         </Pane>
         <FitRoute route={fitPositions} resultsOpen={resultsOpen} focusRequest={routeFocusRequest} />
@@ -358,13 +406,14 @@ function MapView({
         <aside className="map-filter-panel" id="map-filters" aria-label="Capas y filtros del mapa">
           <div className="map-filter-header">
             <div>
-              <span>Capas de riesgo</span>
+              <span>Capas del mapa</span>
               <small>
                 {mapDataLoading
                   ? 'Cargando...'
-                  : !mapLayers.heatmap && !mapLayers.predictionHeatmap && !mapLayers.crimes
+                  : !mapLayers.heatmap && !mapLayers.predictionHeatmap && !mapLayers.crimes && !trafficEnabled
                     ? 'Todas las capas están desactivadas'
                     : [
+                        trafficEnabled ? trafficLayer?.enabled ? 'Tráfico del último cálculo' : 'Tráfico: calcula una ruta en vehículo' : null,
                         mapLayers.heatmap
                           ? `Histórico: ${heatmapPoints.length.toLocaleString('es-PE')} zonas`
                           : null,
@@ -385,6 +434,11 @@ function MapView({
           </div>
 
           <div className="map-layer-options">
+            {travelMode === 'drive' && <label className="map-layer-toggle">
+              <input type="checkbox" checked={mapLayers.traffic ?? true}
+                onChange={(event) => onLayerChange('traffic', event.target.checked)} />
+              <CarFront size={18} /> Tráfico vehicular
+            </label>}
             <label className="map-layer-toggle">
               <input
                 type="checkbox"
@@ -447,49 +501,46 @@ function MapView({
             <RotateCcw size={14} /> Restablecer filtros
           </button>
           </details>
-          <p className="filter-note">
-            El ruteo utiliza el riesgo mensual del modelo seleccionado. Los filtros del histórico solo modifican esas capas.
-          </p>
           {mapError && <p className="filter-note" role="status">{mapError}</p>}
           {mapLayers.predictionHeatmap && <div className="prediction-counts">
             <strong>Tramos en esta vista</strong>
             {Object.entries(RISK_LEVELS).map(([key, level]) => <span key={key}>
               <i style={{ background: level.color }} />{level.label}: {predictionCounts[key].toLocaleString('es-PE')}
             </span>)}
-            <small>El calor agrupa focos cercanos y destaca los scores más elevados. El ruteo evalúa todos los tramos, incluidos los que no destacan en esta capa.</small>
           </div>}
         </aside>
       )}
 
-      {!filtersOpen && (mapLayers.heatmap || mapLayers.predictionHeatmap || recommended.length > 1) && (
-        <div className="heatmap-legends">
-          {mapLayers.heatmap && (
-            <div className="heatmap-legend">
-              <strong>Concentración delictiva histórica</strong>
-              <div className="heatmap-gradient heatmap-gradient--historical" />
-              <div>
-                <span>Menor</span>
-                <span>Media</span>
-                <span>Mayor</span>
-              </div>
-            </div>
-          )}
-          {mapLayers.predictionHeatmap && (
-            <div className="heatmap-legend">
-              <strong>Nivel de riesgo en la zona</strong>
+      {!filtersOpen && <aside className="map-legend" aria-label="Leyenda del mapa">
+        <details open>
+          <summary>Cómo leer el mapa</summary>
+          <div className="map-legend-content">
+            <table className="route-legend-table">
+              <thead><tr><th scope="col">Recorrido</th>
+                <th scope="col"><span><Check size={16} aria-hidden="true" />Elegida</span></th>
+                <th scope="col"><span><Route size={16} aria-hidden="true" />Alternativa</span></th></tr></thead>
+              <tbody>
+                <tr><th scope="row"><CarFront size={19} aria-hidden="true" />En vehículo</th>
+                  <td><LineSample /><span className="sr-only">Línea azul continua</span></td>
+                  <td><LineSample color={ALTERNATIVE_COLOR} /><span className="sr-only">Línea gris continua</span></td></tr>
+                <tr><th scope="row"><Footprints size={19} aria-hidden="true" />A pie</th>
+                  <td><LineSample walking /><span className="sr-only">Puntos azules separados</span></td>
+                  <td><LineSample walking color={ALTERNATIVE_COLOR} /><span className="sr-only">Puntos grises separados</span></td></tr>
+              </tbody>
+            </table>
+            {showTraffic && <section className="traffic-legend" aria-label="Tráfico vehicular">
+              <strong>Tráfico vehicular{trafficTime ? ` · ${trafficTime}` : ''}</strong>
+              <span><LineSample color={TRAFFIC_STYLES.SLOW.color} /><TrafficCone size={18} aria-hidden="true" />Tráfico lento</span>
+              <span><LineSample color={TRAFFIC_STYLES.TRAFFIC_JAM.color} /><TriangleAlert size={18} aria-hidden="true" />Congestión alta</span>
+            </section>}
+            {(mapLayers.heatmap || mapLayers.predictionHeatmap) && <section className="risk-legend">
+              <strong>{mapLayers.predictionHeatmap ? 'Riesgo delictivo estimado' : 'Concentración delictiva histórica'}</strong>
               <div className="street-risk-gradient" />
-              <div className="street-risk-labels">
-                <span>Muy bajo</span><span>Bajo</span><span>Medio</span><span>Alto</span><span>Muy alto</span>
-              </div>
-              <small className="surface-note">{modelName} · Focos de mayor riesgo. Sin color no implica riesgo nulo.</small>
-            </div>
-          )}
-          {recommended.length > 1 && <div className="heatmap-legend route-legend">
-            {showRecommended && <span><i className="legend-route-line" />Ruta recomendada · Menor riesgo</span>}
-            {showAlternative && <span><i className="legend-route-line alternative" />Ruta alternativa · Más corta</span>}
-          </div>}
-        </div>
-      )}
+              <div className="street-risk-labels"><span>Bajo</span><span>Medio</span><span>Alto</span></div>
+            </section>}
+          </div>
+        </details>
+      </aside>}
     </div>
   )
 }

@@ -1,6 +1,7 @@
 from datetime import datetime
 from math import isfinite
 import os
+from dotenv import load_dotenv
 from pathlib import Path
 from time import perf_counter
 from zoneinfo import ZoneInfo
@@ -23,6 +24,7 @@ from app.services.risk_model import RiskModel
 from app.services.risk_surface import RiskSurface
 from app.services.risk_segments import RiskSegments
 from app.services.route_cache import RouteComparisonCache
+from app.services.routing_config import RoutingSettings
 from app.services.routing import (
     generate_route_comparison,
     generate_safe_route,
@@ -32,6 +34,7 @@ from app.services.routing import (
 
 # Define las rutas de datos y permite seleccionar otros artefactos mediante variables de entorno.
 BASE_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(BASE_DIR / ".env", override=False)
 REAL_DATASET_PATH = BASE_DIR / "data" / "DELITOS TOTAL.csv"
 SIDPOL_MODEL_DIR = BASE_DIR / "data" / "procesados_sidpol_v2"
 SIDPOL_READY = (SIDPOL_MODEL_DIR / "entrenamiento_completo.json").exists()
@@ -150,6 +153,7 @@ def route(request: RouteRequest) -> dict:
             turno=request.turno,
             risk_model=risk_model,
             safety_weight=request.safety_weight,
+            mode=request.mode,
         )
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
@@ -165,25 +169,35 @@ def route(request: RouteRequest) -> dict:
 def api_route_calculate(request: ApiRouteRequest) -> dict:
     start = perf_counter()
     try:
+        settings = RoutingSettings.from_env()
+        beta = settings.beta_for_mode(request.mode) if request.beta is None else request.beta
         info = risk_model.model_info(request.modelo_riesgo)
         cache_key = (info["key"], info["prediction_period"], risk_model.model_version,
                      risk_surface.field_config()["version"], request.origin, request.destination,
-                     request.beta, request.buffer_m, request.risk_mode, request.turno)
-        comparison, cache_hit = route_comparison_cache.get_or_compute(cache_key, lambda: generate_route_comparison(
-            origin=(request.origin[0], request.origin[1]),
-            destination=(request.destination[0], request.destination[1]),
-            risk_model=risk_model,
-            modelo_riesgo=request.modelo_riesgo,
-            beta=request.beta,
-            buffer_m=request.buffer_m,
-            risk_mode=request.risk_mode,
-            turno=request.turno,
-        ))
+                     beta, request.buffer_m, request.risk_mode, request.turno, request.mode, settings)
+        def compute():
+            return generate_route_comparison(
+                origin=(request.origin[0], request.origin[1]),
+                destination=(request.destination[0], request.destination[1]),
+                risk_model=risk_model, modelo_riesgo=request.modelo_riesgo,
+                beta=beta, buffer_m=request.buffer_m, risk_mode=request.risk_mode,
+                turno=request.turno, mode=request.mode, routing_settings=settings,
+            )
+        # Evita que la caché de rutas conserve o prolongue datos de Google.
+        # El único TTL de tráfico pertenece al servicio del proveedor.
+        if request.mode == "drive" and settings.google_traffic_enabled:
+            comparison, cache_hit = compute(), False
+        else:
+            comparison, cache_hit = route_comparison_cache.get_or_compute(cache_key, compute)
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
     elapsed_ms = (perf_counter() - start) * 1000
+    selected = comparison["safe_route" if request.routePreference == "safe" else "traditional_route"]
     return {
         **comparison,
+        "route": selected["route"], "distance_m": selected["distance_m"],
+        "duration_s": selected["duration_s"], "risk_score": selected["risk_score"],
+        "traffic": selected["traffic"],
         "route_preference": request.routePreference,
         "recommended_route": (
             "safe_route" if request.routePreference == "safe" else "traditional_route"

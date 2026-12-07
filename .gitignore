@@ -72,6 +72,7 @@ Backend/experiments/*.csv
 
 # Documentación y material académico: conservar localmente, excluir de Git
 *.[mM][dD]
+!Backend/README_MOVILIDAD.md
 *.[mM][dD][xX]
 *.[dD][oO][cC]
 *.[dD][oO][cC][xX]
@@ -105,3 +106,9 @@ Backend/experiments/*.csv
 !requirements.txt
 !requirements-*.txt
 !CMakeLists.txt
+
+# Temporales locales y captura de la interfaz documentada en README
+/tmp/
+!/README.md
+!/Backend/data/README.md
+!/docs/screenshots/*.jpg

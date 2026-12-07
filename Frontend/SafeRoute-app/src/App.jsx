@@ -1,23 +1,23 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { ChevronDown, ChevronUp, MapPin, Route } from 'lucide-react'
+import { CarFront, ChevronDown, ChevronUp, Footprints, MapPin, Route } from 'lucide-react'
 import 'leaflet/dist/leaflet.css'
 import './App.css'
 import RoutePanel from './components/RoutePanel'
 import MapView from './components/MapView'
 import InfoPanel from './components/InfoPanel'
-import { MODEL_OPTIONS, RISK_LEVELS } from './lib/presentation'
+import { MODEL_OPTIONS, routeTitle } from './lib/presentation'
 
 // Define la conexión con la API y los valores iniciales de la consulta y los filtros.
 const API_URL = import.meta.env.VITE_API_URL || `http://${window.location.hostname}:8000/api`
 const LIMA_METRO_CENTER = [-12.0464, -77.0428]
 const EMPTY_ROUTE_POSITIONS = Object.freeze([])
 const SHARED_RISK_FIELD_VERSION = 'shared-risk-field-v1'
+const WALK_RISK_WEIGHT = 10
 const DEFAULT_FORM = {
   originLat: '',
   originLng: '',
   destinationLat: '',
   destinationLng: '',
-  safetyWeight: 0.7,
 }
 const DEFAULT_FILTERS = {
   turno: 'todos',
@@ -60,6 +60,7 @@ function App() {
     crimes: false,
     heatmap: false,
     predictionHeatmap: true,
+    traffic: true,
   })
   const [historicalDataLoading, setHistoricalDataLoading] = useState(false)
   const [predictionDataLoading, setPredictionDataLoading] = useState(false)
@@ -76,14 +77,15 @@ function App() {
   const [geoLoading, setGeoLoading] = useState({ origin: false, destination: false })
   const [mapCenter, setMapCenter] = useState(LIMA_METRO_CENTER)
   const [routePreference, setRoutePreference] = useState('safe')
+  const [travelMode, setTravelMode] = useState('drive')
   const riskMode = 'predicted'
   const [riskModel, setRiskModel] = useState('random_forest')
   const [models, setModels] = useState(MODEL_OPTIONS.map((model) => ({ ...model, available: false })))
   const [modelsLoading, setModelsLoading] = useState(true)
   const [resultsOpen, setResultsOpen] = useState(true)
-  const [routeView, setRouteView] = useState('both')
   const [routeFocusRequest, setRouteFocusRequest] = useState(0)
   const routeRequest = useRef(null)
+  const hasRequestedRoute = useRef(false)
   const activeModel = models.find((model) => model.key === riskModel)
   const handlePredictionBoundsChange = useCallback((viewport) => {
     setPredictionBounds((current) => current && current.zoom === viewport.zoom
@@ -97,11 +99,11 @@ function App() {
     }))
   }, [])
 
-  const compatibleRoute = routeMeta?.risk_field?.version === SHARED_RISK_FIELD_VERSION
+  const compatibleRoute = routeMeta?.risk_field?.version === SHARED_RISK_FIELD_VERSION && routeMeta?.mode === travelMode
   const safeRoute = compatibleRoute ? routeData.safe : null
   const traditionalRoute = compatibleRoute ? routeData.traditional : null
-  const origin = parseCoordinatePair(form.originLat, form.originLng)
-  const destination = parseCoordinatePair(form.destinationLat, form.destinationLng)
+  const origin = useMemo(() => parseCoordinatePair(form.originLat, form.originLng), [form.originLat, form.originLng])
+  const destination = useMemo(() => parseCoordinatePair(form.destinationLat, form.destinationLng), [form.destinationLat, form.destinationLng])
   const safeRoutePositions = useMemo(
     () => safeRoute?.route.map((point) => [point.lat, point.lng]) ?? [],
     [safeRoute],
@@ -134,16 +136,6 @@ function App() {
     loadModels()
     return () => controller.abort()
   }, [])
-
-  useEffect(() => {
-    // Descarta la ruta anterior cuando cambian el modelo o los extremos de la consulta.
-    routeRequest.current?.abort()
-    setRouteData({ safe: null, traditional: null })
-    setRouteMeta(null)
-    setStatus('idle')
-    setResultsOpen(true)
-    setRouteView('both')
-  }, [riskModel, form.originLat, form.originLng, form.destinationLat, form.destinationLng])
 
   useEffect(() => () => routeRequest.current?.abort(), [])
 
@@ -257,9 +249,8 @@ function App() {
     }
   }, [mapLayers.predictionHeatmap, predictionBounds, riskModel, modelsLoading, activeModel?.prediction_period])
 
-  // Valida origen y destino, solicita las dos rutas y comprueba que usan el mismo campo del mapa.
-  async function handleSubmit(event) {
-    event.preventDefault()
+  // A pie evita el riesgo general; en vehículo se consideran distancia y tráfico.
+  const calculateRoute = useCallback(async () => {
     if (!origin || !destination) {
       setError('Selecciona un origen y un destino válidos.')
       setStatus('error')
@@ -279,13 +270,14 @@ function App() {
         body: JSON.stringify({
           origin,
           destination,
-          alpha: Number(form.safetyWeight),
+          alpha: 0.7,
+          beta: travelMode === 'walk' ? WALK_RISK_WEIGHT : 0,
           turno: null,
-          routePreference,
+          routePreference: 'safe',
           modelo_riesgo: riskModel,
-          beta: 10,
           buffer_m: 200,
           risk_mode: riskMode,
+          mode: travelMode,
         }),
       })
       if (!response.ok) {
@@ -294,7 +286,7 @@ function App() {
       }
       const data = await response.json()
       if (controller.signal.aborted) return
-      if (data.modelo_usado !== activeModel?.name || data.periodo_prediccion !== activeModel?.prediction_period || data.turno_riesgo !== null
+      if (data.mode !== travelMode || data.modelo_usado !== activeModel?.name || data.periodo_prediccion !== activeModel?.prediction_period || data.turno_riesgo !== null
         || data.risk_field?.version !== SHARED_RISK_FIELD_VERSION) {
         throw new Error('La ruta recibió predicciones de un modelo o periodo diferente al mostrado en el mapa.')
       }
@@ -302,13 +294,33 @@ function App() {
       setRouteMeta(data)
       setStatus('success')
       setResultsOpen(true)
-      setRouteView('both')
       setRouteFocusRequest((current) => current + 1)
     } catch (requestError) {
       if (requestError.name === 'AbortError') return
       setError(requestError.message)
       setStatus('error')
     }
+  }, [origin, destination, travelMode, riskModel, activeModel?.name, activeModel?.prediction_period])
+
+  useEffect(() => {
+    routeRequest.current?.abort()
+    setRouteData({ safe: null, traditional: null })
+    setRouteMeta(null)
+    setError('')
+    setStatus('idle')
+    setResultsOpen(true)
+    // Al cambiar la modalidad se recalculan geometría y tiempo. La respuesta
+    // anterior queda cancelada para que no pueda sobrescribir la nueva.
+    if (hasRequestedRoute.current && origin && destination && activeModel?.available && !modelsLoading) {
+      calculateRoute()
+    }
+    return () => routeRequest.current?.abort()
+  }, [calculateRoute, origin, destination, activeModel?.available, modelsLoading])
+
+  function handleSubmit(event) {
+    event.preventDefault()
+    hasRequestedRoute.current = true
+    calculateRoute()
   }
 
   function handleAddressChange(type, value) {
@@ -326,19 +338,7 @@ function App() {
 
   function handlePreferenceChange(preference) {
     setRoutePreference(preference)
-    setForm((current) => ({
-      ...current,
-      safetyWeight: preference === 'safe' ? 0.7 : 0,
-    }))
-  }
-
-  // Solicita el enfoque de una ruta solo cuando el usuario cambia la vista de resultados.
-  function handleRouteViewChange(view) {
-    setRouteView(view)
     setRouteFocusRequest((current) => current + 1)
-    if (window.matchMedia('(max-width: 1024px)').matches) {
-      document.getElementById('map-stage')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-    }
   }
 
   // Obtiene una etiqueta de dirección para las coordenadas seleccionadas en el mapa.
@@ -423,21 +423,11 @@ function App() {
     else setDestinationQuery('')
   }
 
-  const estimateMinutes = (distanceKm, speedKmh = 25) =>
-    distanceKm ? Math.round((distanceKm / speedKmh) * 60) : null
+  const estimateMinutes = (distanceKm) =>
+    distanceKm ? Math.round((distanceKm / (travelMode === 'walk' ? 4.8 : 25)) * 60) : null
   const safeMinutes = safeRoute?.time_min ?? estimateMinutes(safeRoute?.distance_km)
   const traditionalMinutes =
     traditionalRoute?.time_min ?? estimateMinutes(traditionalRoute?.distance_km)
-  const riskReduction =
-    routeMeta?.risk_reduction ??
-    (safeRoute && traditionalRoute
-      ? Math.max(
-          0,
-          Math.round(
-            (1 - safeRoute.risk_score / Math.max(traditionalRoute.risk_score, 0.01)) * 100,
-          ),
-        )
-      : null)
 
   return (
     <main className="app-shell">
@@ -448,6 +438,8 @@ function App() {
         geoLoading={geoLoading}
         geoStatus={geoStatus}
         routePreference={routePreference}
+        travelMode={travelMode}
+        onTravelModeChange={setTravelMode}
         riskModel={riskModel}
         models={models}
         modelsLoading={modelsLoading}
@@ -468,13 +460,8 @@ function App() {
         <header className="map-header">
           <MapPin size={27} aria-hidden="true" />
           <div>
-            <h2>Mapa de rutas seguras</h2>
+            <h2>Mapa de rutas</h2>
             <p>Lima Metropolitana</p>
-          </div>
-          <div className="risk-scale" aria-label="Escala del nivel de riesgo">
-            {Object.entries(RISK_LEVELS).map(([key, level]) => (
-              <span key={key}><i style={{ background: level.color }} />{level.label}</span>
-            ))}
           </div>
         </header>
         <div className="map-stage" id="map-stage">
@@ -494,6 +481,8 @@ function App() {
             predictionCounts={predictionCounts}
             onPredictionBoundsChange={handlePredictionBoundsChange}
             modelName={activeModel?.name ?? 'Modelo seleccionado'}
+            travelMode={travelMode}
+            trafficLayer={compatibleRoute ? routeMeta?.traffic_layer : null}
             crimeFilters={crimeFilters}
             filterOptions={filterOptions}
             mapLayers={mapLayers}
@@ -507,9 +496,9 @@ function App() {
             safeRoutePositions={safeRoutePositions}
             traditionalRoutePositions={routeMeta?.misma_ruta ? EMPTY_ROUTE_POSITIONS : traditionalRoutePositions}
             routePreference={routePreference}
+            recommendedLabel={routeMeta?.misma_ruta ? 'Más corta' : routeTitle('safe', safeRoute ?? {}, traditionalRoute)}
             safeSegments={safeRoute?.segments}
             traditionalSegments={traditionalRoute?.segments}
-            routeView={routeView}
             routeFocusRequest={routeFocusRequest}
             sameRoute={routeMeta?.misma_ruta === true}
             accessConnectors={routePreference === 'fast' ? traditionalRoute?.access_connectors : safeRoute?.access_connectors}
@@ -519,13 +508,16 @@ function App() {
             <button className="results-toggle" type="button" aria-expanded={resultsOpen}
               aria-controls="route-results" onClick={() => setResultsOpen((current) => !current)}>
               <Route size={24} className="results-heading-icon" aria-hidden="true" />
-              <span>Comparación de rutas<small>{activeModel?.name} · Riesgo mensual</small></span>
+              <span>Comparar rutas<span className="results-mode">
+                {travelMode === 'walk' ? <Footprints size={18} aria-hidden="true" /> : <CarFront size={18} aria-hidden="true" />}
+                {travelMode === 'walk' ? 'A pie' : 'En vehículo'}
+              </span></span>
               {resultsOpen ? <ChevronUp size={17} /> : <ChevronDown size={17} />}
             </button>
             {resultsOpen && <InfoPanel safeRoute={safeRoute} traditionalRoute={traditionalRoute}
               safeMinutes={safeMinutes} traditionalMinutes={traditionalMinutes}
-              riskReduction={riskReduction} routeMeta={routeMeta} routePreference={routePreference}
-              routeView={routeView} onRouteViewChange={handleRouteViewChange} />}
+              routeMeta={routeMeta} routePreference={routePreference}
+              onRouteSelect={handlePreferenceChange} />}
           </section>}
         </div>
       </section>

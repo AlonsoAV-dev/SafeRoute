@@ -160,7 +160,7 @@ class RoutingTests(unittest.TestCase):
                 risk_model=FakeRiskModel(),
             )
         self.assertEqual(result["risk_reduction"], 0)
-        self.assertIn("coincide con la ruta más rápida", result["mensaje"])
+        self.assertIn("menor distancia", result["mensaje"])
 
 
 if __name__ == "__main__":

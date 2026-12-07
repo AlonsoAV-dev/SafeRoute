@@ -228,7 +228,7 @@ def run_origin(data,phase,period,window,families,epochs=4):
                 # XGBOOST: 320 árboles sucesivos, profundidad 5 y tasa 0,055; entrada tabular con NKDE.
                 model=fit_model(SPEC,x,y,w)
             else:
-                # RANDOM FOREST: combina 200 árboles de profundidad máxima 16; misma entrada con NKDE.
+                # RANDOM FOREST: combina 200 árboles de profundidad máxima 16.
                 model=RandomForestClassifier(**RF_PARAMETERS).fit(x,y,sample_weight=w)
             # Ambos clasificadores producen probabilidades para las tres clases de riesgo.
             p=predictions(model,current)

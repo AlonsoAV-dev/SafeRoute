@@ -21,6 +21,10 @@ from app.services.risk_model import (
 )
 from app.services.segmentos import construir_id_segmento
 from app.services.alternative_routes import route_signature, search_alternatives
+from app.services.google_traffic import TrafficSnapshot, get_google_traffic_service
+from app.services.road_networks import load_walk_graph
+from app.services.routing_config import RoutingSettings, normalized_edge_cost
+from app.services.traffic_matching import assign_traffic_scores
 from app.services.hotspot_routing import (
     assign_heatmap_scores, choose_avoidance_graph, crossing_reasons, field_edge_cost,
     RED_PENALTY, ORANGE_PENALTY,
@@ -47,12 +51,21 @@ def generate_route_comparison(
     destination: tuple[float, float],
     risk_model: RiskModel,
     modelo_riesgo: str = "auto",
-    beta: float = 10,
+    beta: float | None = None,
     buffer_m: int = 200,
     risk_mode: str = "predicted",
     turno: str | None = None,
+    mode: str | None = None,
+    routing_settings: RoutingSettings | None = None,
 ) -> dict:
     started_at = perf_counter()
+    settings = routing_settings or RoutingSettings.from_env()
+    travel_costs = mode is not None
+    if mode not in {None, "walk", "drive"}:
+        raise ValueError("Modo de desplazamiento no soportado")
+    beta = (settings.beta_for_mode(mode) if travel_costs else 10.0) if beta is None else beta
+    vehicle_without_risk = mode == "drive" and beta == 0 and settings.delta_risk_traffic == 0
+    traffic_layer = TrafficSnapshot().map_layer(mode)
     model_used = risk_model.resolve_model(modelo_riesgo)
     info_provider = getattr(risk_model, "model_info", None)
     model_details = info_provider(modelo_riesgo) if callable(info_provider) else {
@@ -60,12 +73,13 @@ def generate_route_comparison(
         "supports_turns": False, "unit": "segmento",
     }
     try:
-        graph, start_node, end_node, node_to_latlng = _build_osm_graph_base(
-            origin, destination
-        )
-        graph_source = "OpenStreetMap local"
+        graph, start_node, end_node, node_to_latlng = (
+            _build_osm_graph_base(origin, destination, mode=mode) if travel_costs
+            else _build_osm_graph_base(origin, destination))
+        graph_source = "OpenStreetMap peatonal" if mode == "walk" else "OpenStreetMap local"
     except (nx.NetworkXException, ValueError, RuntimeError, OSError) as error:
         raise ValueError(
+            str(error) if mode == "walk" else
             "No se pudo encontrar una ruta conectada en la red vial local. "
             "Selecciona puntos cercanos a calles dentro de Lima Metropolitana."
         ) from error
@@ -79,22 +93,48 @@ def generate_route_comparison(
         risk_mode,
         modelo_riesgo,
         turno,
+        mode=mode or "drive",
+        routing_settings=settings,
     )
     # En el modo mensual asigna a las calles el mismo campo de riesgo que representa el mapa.
     field_info = None
-    if risk_mode == "predicted" and turno is None:
+    if risk_mode == "predicted" and turno is None and callable(getattr(risk_model, "spatial_risk_surface", None)):
         field_info = assign_heatmap_scores(graph, node_to_latlng,
             risk_model.spatial_risk_surface(), modelo_riesgo,
             [origin, destination, node_to_latlng(start_node), node_to_latlng(end_node)])
+        if mode == "walk":
+            for _, _, _, data in _iter_edges(graph):
+                if data.get("risk_prediction_source") == "unavailable":
+                    # Ausencia de predicción peatonal no significa calle segura.
+                    data["risk_segment_normalized"] = max(data["risk_segment_normalized"], settings.walk_unknown_risk_score)
+                    data["risk_level"] = level_from_score(data["risk_segment_normalized"])
+                    data["cost_exposure"] = data["distance_m"] * data["risk_segment_normalized"]
         field_scores = [data["risk_segment_normalized"] for _, _, _, data in _iter_edges(graph)]
         risk_summary.update(min=min(field_scores, default=0), max=max(field_scores, default=0),
                             p95=float(np.percentile(field_scores, 95)) if field_scores else 0)
+    if travel_costs:
+        # Ninguna consulta al proveedor se crea ni ejecuta en modo peatón.
+        snapshot = (get_google_traffic_service(settings).get_traffic(origin, destination)
+                    if mode == "drive" else TrafficSnapshot(status="not_applicable"))
+        traffic_layer = snapshot.map_layer(mode)
+        graph.graph.update(travel_mode=mode, travel_costs=True, routing_settings=settings,
+                           risk_used_for_routing=not vehicle_without_risk,
+                           objective_beta=beta,
+                           distance_normalization_m=max(settings.distance_normalization_m,
+                               max((d["distance_m"] for _, _, _, d in _iter_edges(graph)), default=1)))
+        graph.graph["traffic"] = assign_traffic_scores(graph, node_to_latlng, snapshot, mode, settings)
+        _set_safe_cost(graph, beta)
+        for _, _, _, data in _iter_edges(graph):
+            data["cost_hotspot"] = data["cost_safe"]
+            speed = settings.walk_speed_kmh if mode == "walk" else settings.drive_speed_kmh
+            factor = data.get("traffic_time_factor", 1.0) if mode == "drive" else 1.0
+            data["time_min"] = data["distance_m"] / (speed * 1000 / 60) * factor
     risks_ready_at = perf_counter()
     path_cache = WeakKeyDictionary()
     summary_cache = {}
 
     def solve(target, weight):
-        field_cost = bool(target.graph.get("risk_field_version"))
+        field_cost = bool(target.graph.get("risk_field_version")) and not travel_costs
         if weight == "cost_safe":
             key = ("field_cost" if field_cost else "cost_safe", target.graph["safe_beta"])
         elif weight == "cost_hotspot" and field_cost:
@@ -120,22 +160,34 @@ def generate_route_comparison(
     distance_limit_km = fast_route["distance_km"] * MAX_SAFE_DISTANCE_FACTOR
     avoidance_policy = None
     search_graph, reference_path, reference_route = graph, fast_path, fast_route
-    if field_info is not None:
+    if field_info is not None and not vehicle_without_risk:
         search_graph, reference_path, reference_route, avoidance_policy = choose_avoidance_graph(
             graph, solve=solve, summarize=summarize, distance_limit_km=distance_limit_km,
             endpoint_info=field_info)
 
-    safe_candidates, beta_diagnostics = search_alternatives(
-        search_graph, reference_path, reference_route,
-        solve=solve,
-        summarize=summarize,
-        configure_beta=lambda value: _set_safe_cost(search_graph, value),
-        beta_values=BETA_VALUES, requested_beta=beta,
-        distance_limit_km=distance_limit_km,
-    )
-    if field_info is not None:
+    if vehicle_without_risk:
+        # Sin restricciones, barridos de beta ni desvíos guiados por delitos.
+        # El campo se conserva únicamente para las métricas y el heatmap.
+        path = solve(search_graph, "cost_safe")
+        route = summarize(search_graph, path, "cost_safe")
+        safe_candidates = [{"beta": 0, "strategy": "distancia_y_trafico", "route": route, "weight": "cost_safe"}]
+        beta_diagnostics = [{"beta": 0, "strategy": "distancia_y_trafico", "distance_km": route["distance_km"],
+            "geometry_changed": route_signature(route) != route_signature(fast_route),
+            "within_distance_limit": route["distance_km"] <= distance_limit_km + 1e-9}]
+    else:
+        safe_candidates, beta_diagnostics = search_alternatives(
+            search_graph, reference_path, reference_route,
+            solve=solve,
+            summarize=summarize,
+            configure_beta=lambda value: _set_safe_cost(search_graph, value),
+            beta_values=BETA_VALUES, requested_beta=beta,
+            distance_limit_km=distance_limit_km,
+        )
+    if avoidance_policy is not None:
         safe_candidates.append({"beta": 0, "strategy": "menor_distancia_del_grafo_admisible",
                                 "route": reference_route, "weight": "cost_fast"})
+    elif travel_costs:
+        safe_candidates.append({"beta": 0, "strategy": "menor_distancia", "route": fast_route, "weight": "cost_fast"})
     fast_signature = route_signature(fast_route)
     alternatives = []
     rejected = {"mismo_recorrido": 0, "desvio_excesivo": 0, "mejora_insuficiente": 0}
@@ -143,9 +195,9 @@ def generate_route_comparison(
         candidate["reduction"] = _risk_reduction(fast_route["risk_total"], candidate["route"]["risk_total"])
         if candidate["route"]["distance_km"] > distance_limit_km + 1e-9:
             rejected["desvio_excesivo"] += 1
-        elif field_info is not None:
-            # La prioridad es no atravesar rojo/naranja. Un desvío puede ser
-            # válido aunque su exposición lineal o su distancia sean mayores.
+        elif field_info is not None or travel_costs:
+            # Los modos explícitos comparan su costo configurado. El filtrado
+            # por colores, cuando corresponde, ya se aplicó al grafo de búsqueda.
             alternatives.append(candidate)
         elif route_signature(candidate["route"]) == fast_signature:
             rejected["mismo_recorrido"] += 1
@@ -155,9 +207,11 @@ def generate_route_comparison(
             rejected["mejora_insuficiente"] += 1
         else:
             alternatives.append(candidate)
-    # Selecciona una alternativa priorizando los cruces de riesgo y la exposición dentro del desvío permitido.
+    # Selecciona por el costo del modo; preserva la política de los experimentos históricos.
     if alternatives:
-        selected = max(
+        selected = min(alternatives, key=lambda candidate: (
+            candidate["route"]["objective_cost"], candidate["route"]["distance_km"]
+        )) if travel_costs else max(
             alternatives,
             key=(lambda candidate: (
                 -candidate["route"].get("red_avoidable_m", 0),
@@ -195,6 +249,15 @@ def generate_route_comparison(
             "distancia_m" if selected_weight == "cost_fast" else
             "integral_vial_del_RISK_SCORE_del_heatmap"
         )
+    if travel_costs:
+        selected_formula = "sum(distancia_normalizada * (alpha_distance"
+        if not vehicle_without_risk:
+            selected_formula += " + beta_risk * RiskScore"
+        if vehicle_without_risk:
+            selected_formula += " + gamma_traffic * TrafficScore"
+        elif mode == "drive":
+            selected_formula += " + gamma_traffic * TrafficScore + delta_risk_traffic * RiskScore * TrafficScore"
+        selected_formula += "))"
 
     same_route = route_signature(safe_route) == fast_signature
     if same_route:
@@ -212,6 +275,8 @@ def generate_route_comparison(
             f"La ruta segura reduce la exposición estimada en {reduction:.2f}% "
             f"con una variación de distancia de {distance_delta:+.2f} km."
         )
+        if travel_costs:
+            message = "A* seleccionó el recorrido de menor costo combinado entre las alternativas admisibles."
     if avoidance_policy is not None:
         exceptions = crossing_reasons(safe_route, avoidance_policy)
         avoidance_policy["crossing_reasons"] = exceptions
@@ -221,6 +286,11 @@ def generate_route_comparison(
                    else " ".join(exceptions))
         if same_route:
             message += " La ruta más corta coincide con el recorrido recomendado bajo este criterio."
+    if vehicle_without_risk:
+        message = ("A* seleccionó la ruta por distancia y tráfico, dentro del límite de desvío de 50 %. "
+                   "El riesgo delictivo se muestra solo como información.")
+        if same_route:
+            message += " Coincide con la ruta de menor distancia."
 
     alternative_count = len({route_signature(candidate["route"]) for candidate in safe_candidates} | {fast_signature})
     shared_ids = {segment["id_segmento"] for segment in safe_route["segments"]} & {segment["id_segmento"] for segment in fast_route["segments"]}
@@ -229,6 +299,8 @@ def generate_route_comparison(
             segment["compartido"] = segment["id_segmento"] in shared_ids
     shared_distance = sum(segment["distancia_metros"] for segment in safe_route["segments"] if segment["compartido"])
     paths_ready_at = perf_counter()
+    LOGGER.info("astar_summary mode=%s path_search_ms=%.2f alternatives=%s",
+                mode or "drive", (paths_ready_at - risks_ready_at) * 1000, alternative_count)
     LOGGER.info(
         "route_comparison source=%s alternatives=%s model=%s buffer=%sm "
         "beta=%s fast_risk=%.4f safe_risk=%.4f fast_high=%s safe_high=%s "
@@ -254,6 +326,8 @@ def generate_route_comparison(
         route.pop("edge_path", None)
 
     return {
+        "mode": mode or "drive",
+        "risk_used_for_routing": not vehicle_without_risk,
         "safe_route": safe_route,
         "traditional_route": fast_route,
         "ruta_segura": _spanish_route_alias(safe_route),
@@ -271,9 +345,10 @@ def generate_route_comparison(
         "unidad_prediccion": "segmento × mes × turno" if turno and model_details["supports_turns"] else "segmento × mes",
         "metricas_modelo": risk_model.metrics_for_model(modelo_riesgo),
         "parametros_a_star": {
-            "alpha": 0 if safe_beta is None else 1,
+            "alpha": settings.alpha_distance if travel_costs else 0 if safe_beta is None else 1,
             "beta_ruta_rapida": 0,
-            "beta_ruta_segura": safe_beta,
+            "beta_ruta_segura": beta if travel_costs else safe_beta,
+            "beta_busqueda_seleccionada": safe_beta,
             "buffer_m": buffer_m,
             "peso_riesgo_historico": (
                 1.0 if risk_mode == "historical" else HISTORICAL_RISK_WEIGHT
@@ -289,12 +364,21 @@ def generate_route_comparison(
                 (MAX_SAFE_DISTANCE_FACTOR - 1) * 100, 1
             ),
             "formula": selected_formula,
-            "criterio_seleccion": "evitar rojo, después naranja, luego exposición y distancia; desvío máximo de 50 %" if field_info else
+            "criterio_seleccion": "distancia y tráfico; riesgo informativo; sin excluir zonas rojas/naranjas; desvío máximo de 50 %" if vehicle_without_risk else
+                                  "menor costo combinado; respeta las zonas evitables y el desvío máximo de 50 %" if travel_costs else
+                                  "evitar rojo, después naranja, luego exposición y distancia; desvío máximo de 50 %" if field_info else
                                   "menor distancia en riesgo alto entre rutas con menor exposición y desvío máximo de 50 %",
-            "penalizacion_rojo": RED_PENALTY if field_info else None,
-            "penalizacion_naranja": ORANGE_PENALTY if field_info else None,
+            "alpha_distance": settings.alpha_distance if travel_costs else 1,
+            "beta_risk": beta,
+            "gamma_traffic": settings.gamma_traffic if mode == "drive" else 0,
+            "delta_risk_traffic": settings.delta_risk_traffic if mode == "drive" else 0,
+            "distance_normalization_m": graph.graph.get("distance_normalization_m"),
+            "penalizacion_rojo": RED_PENALTY if avoidance_policy else None,
+            "penalizacion_naranja": ORANGE_PENALTY if avoidance_policy else None,
         },
         "risk_field": field_info["field"] if field_info else None,
+        "traffic": safe_route.get("traffic", {"enabled": False}),
+        "traffic_layer": traffic_layer,
         "hotspot_policy": avoidance_policy,
         "diagnostico_beta": beta_diagnostics,
         "diagnostico_busqueda": {
@@ -331,14 +415,16 @@ def generate_safe_route(
     risk_model: RiskModel,
     safety_weight: float,
     alpha: float | None = None,
+    mode: str = "drive",
 ) -> dict:
     del safety_weight
     comparison = generate_route_comparison(
         origin=origin,
         destination=destination,
         risk_model=risk_model,
-        beta=10 if alpha is None else max(0, min(20, alpha * 20)),
+        beta=None if alpha is None else max(0, min(20, alpha * 20)),
         turno=turno,
+        mode=mode,
     )
     return comparison["safe_route"]
 
@@ -347,13 +433,22 @@ def generate_safe_route(
 def _build_osm_graph_base(
     origin: tuple[float, float],
     destination: tuple[float, float],
+    mode: str = "drive",
 ) -> tuple[nx.MultiDiGraph, int, int, Callable[[int], tuple[float, float]]]:
-    base_graph, node_ids, coordinates, node_tree = _load_local_road_network()
-    distances, indices = node_tree.query(
-        np.radians(np.asarray([origin, destination])),
-        k=1,
-    )
-    if float(distances.max()) * EARTH_RADIUS_M > 3_000:
+    # Comprueba cobertura antes de descargar un corredor peatonal fuera del área
+    # del modelo. Las calles de walk proceden de una descarga OSM independiente.
+    if mode == "walk":
+        _, _, _, drive_tree = _load_local_road_network()
+        distances, _ = drive_tree.query(np.radians(np.asarray([origin, destination])), k=1)
+        if float(distances.max()) * EARTH_RADIUS_M > 3_000:
+            raise ValueError("Los puntos están fuera del área de riesgo de Lima Metropolitana.")
+        base_graph, node_ids, coordinates, node_tree = _index_walk_network(load_walk_graph(origin, destination))
+        distances, indices = _snap_walk_nodes(base_graph, node_ids, node_tree, origin, destination)
+    else:
+        base_graph, node_ids, coordinates, node_tree = _load_local_road_network()
+        distances, indices = node_tree.query(np.radians(np.asarray([origin, destination])), k=1)
+    max_snap = 250 if mode == "walk" else 3_000
+    if float(distances.max()) * EARTH_RADIUS_M > max_snap:
         raise ValueError("Los puntos están fuera de la red vial local.")
     start_node = node_ids[int(indices[0][0])]
     end_node = node_ids[int(indices[1][0])]
@@ -386,6 +481,25 @@ def _build_osm_graph_base(
     return graph, start_node, end_node, node_to_latlng
 
 
+def _snap_walk_nodes(graph, node_ids, node_tree, origin, destination):
+    """Evita ajustar una plaza a un sendero OSM aislado de la red caminable."""
+    indices, distances = node_tree.query_radius(np.radians(np.asarray([origin, destination])),
+        r=250 / EARTH_RADIUS_M, return_distance=True, sort_results=True)
+    by_component = []
+    for point_indices, point_distances in zip(indices, distances):
+        candidates = {}
+        for index, distance in zip(point_indices, point_distances):
+            component = graph.nodes[node_ids[int(index)]]["walk_component"]
+            candidates.setdefault(component, (float(distance), int(index)))
+        by_component.append(candidates)
+    common = by_component[0].keys() & by_component[1].keys()
+    if not common:
+        raise ValueError("No hay una red peatonal conectada a menos de 250 m de ambos puntos.")
+    selected = min(common, key=lambda c: by_component[0][c][0] + by_component[1][c][0])
+    pairs = [candidates[selected] for candidates in by_component]
+    return np.asarray([[p[0]] for p in pairs]), np.asarray([[p[1]] for p in pairs])
+
+
 def _distances_to_point_m(coordinates: np.ndarray, point: tuple[float, float]) -> np.ndarray:
     latitudes, longitudes = np.radians(coordinates).T
     latitude, longitude = np.radians(point)
@@ -394,16 +508,21 @@ def _distances_to_point_m(coordinates: np.ndarray, point: tuple[float, float]) -
 
 
 @lru_cache(maxsize=1)
-# Carga y conserva en memoria la red local y el índice utilizado para localizar nodos.
-def _load_local_road_network() -> tuple[
-    nx.MultiDiGraph,
-    tuple[int, ...],
-    np.ndarray,
-    BallTree,
-]:
+def _load_local_road_network():
     if not ROAD_GRAPH_PATH.exists():
         raise FileNotFoundError(f"No existe la red vial local: {ROAD_GRAPH_PATH}")
-    graph = ox.load_graphml(ROAD_GRAPH_PATH)
+    return _index_road_network(ox.load_graphml(ROAD_GRAPH_PATH))
+
+
+@lru_cache(maxsize=3)
+def _index_walk_network(graph):
+    for component, nodes in enumerate(nx.weakly_connected_components(graph)):
+        for node in nodes:
+            graph.nodes[node]["walk_component"] = component
+    return _index_road_network(graph)
+
+
+def _index_road_network(graph):
     node_ids = tuple(graph.nodes)
     coordinates = np.asarray(
         [
@@ -497,6 +616,8 @@ def _assign_segment_risks(
     risk_mode: str,
     modelo_riesgo: str,
     turno: str | None = None,
+    mode: str = "drive",
+    routing_settings: RoutingSettings | None = None,
 ) -> dict:
     if risk_mode not in {"predicted", "historical", "hybrid"}:
         raise ValueError(f"Modo de riesgo no soportado: {risk_mode}")
@@ -522,11 +643,22 @@ def _assign_segment_risks(
         )
         raw_risk = crime_stats["weight_sum"] / max(length / 100, 1)
         tramo_id = construir_id_segmento(u, v, key, data)
-        prediction = (
-            (prediction_lookup.get(tramo_id) or _predict_segment_with_model(risk_model, tramo_id, midpoint, modelo_riesgo, turno))
-            if needs_prediction
-            else RiskPrediction(score=0.0, level="bajo")
-        )
+        prediction_source = "segment_prediction"
+        if not needs_prediction:
+            prediction = RiskPrediction(score=0.0, level="bajo")
+            prediction_source = "historical"
+        elif tramo_id in prediction_lookup:
+            prediction = prediction_lookup[tramo_id]
+        elif mode == "walk":
+            try:
+                prediction = risk_model.predict_point(*midpoint, turno=turno, modelo_riesgo=modelo_riesgo)
+                prediction_source = "spatial_transfer"
+            except ValueError:
+                score = (routing_settings or RoutingSettings()).walk_unknown_risk_score
+                prediction = RiskPrediction(score=score, level=level_from_score(score))
+                prediction_source = "unavailable"
+        else:
+            prediction = _predict_segment_with_model(risk_model, tramo_id, midpoint, modelo_riesgo, turno)
         edge_rows.append(
             {
                 "u": u,
@@ -541,6 +673,7 @@ def _assign_segment_risks(
                 "raw_risk": raw_risk,
                 "tramo_id": tramo_id,
                 "prediction": prediction,
+                "prediction_source": prediction_source,
             }
         )
 
@@ -578,6 +711,7 @@ def _assign_segment_risks(
                 "risk_segment_raw": row["raw_risk"],
                 "risk_historical_normalized": historical,
                 "risk_predicted": predicted,
+                "risk_prediction_source": row["prediction_source"],
                 "risk_segment_normalized": normalized,
                 "risk_level": (
                     row["prediction"].level
@@ -652,6 +786,11 @@ def _edge_sample_points(data, start, end) -> list[tuple[float, float]]:
 def _set_safe_cost(graph, beta: float) -> None:
     graph.graph["safe_beta"] = beta
     for _, _, _, data in _iter_edges(graph):
+        if graph.graph.get("travel_costs"):
+            data["cost_safe"] = normalized_edge_cost(data["distance_m"], data["risk_segment_normalized"],
+                data.get("traffic_score", 0), graph.graph["travel_mode"], graph.graph["routing_settings"],
+                beta=beta, normalization_m=graph.graph["distance_normalization_m"])
+            continue
         data["cost_safe"] = field_edge_cost(data, beta) if data.get("risk_field_version") else _edge_cost(
             float(data["distance_m"]),
             float(data["risk_segment_normalized"]),
@@ -674,6 +813,10 @@ def _compute_path(graph, start_node, end_node, node_to_latlng, weight):
         heuristic = lambda a, b: distances[a]
     else:
         heuristic = lambda a, b: haversine_m(*node_to_latlng(a), *node_to_latlng(b))
+    if graph.graph.get("travel_costs") and weight in {"cost_safe", "cost_hotspot"}:
+        distance_heuristic = heuristic
+        scale = graph.graph["routing_settings"].alpha_distance / graph.graph["distance_normalization_m"]
+        heuristic = lambda a, b: distance_heuristic(a, b) * scale
     return nx.astar_path(
         graph,
         start_node,
@@ -713,6 +856,7 @@ def _route_metrics(
                     float(data["risk_historical_normalized"]), 6
                 ),
                 "riesgo_predicho": round(float(data["risk_predicted"]), 6),
+                "risk_prediction_source": data.get("risk_prediction_source", "segment_prediction"),
                 "nivel_modelo": str(data.get("risk_model_level", data["risk_level"])),
                 "riesgo_mapa_maximo": round(float(data.get("risk_map_max", data["risk_segment_normalized"])), 6),
                 "metros_rojos": round(float(data.get("red_m", 0)), 3),
@@ -723,6 +867,10 @@ def _route_metrics(
                     float(data["risk_segment_normalized"]), 6
                 ),
                 "nivel_riesgo": str(data["risk_level"]),
+                "traffic_score": round(float(data.get("traffic_score", 0)), 6),
+                "traffic_known": bool(data.get("traffic_known", False)),
+                "traffic_coverage": round(float(data.get("traffic_coverage", 0)), 4),
+                "traffic_state": data.get("traffic_state", "NOT_APPLICABLE"),
                 "coordenadas": [
                     {"lat": round(lat, 6), "lng": round(lng, 6)}
                     for lat, lng in coordinates
@@ -749,13 +897,38 @@ def _route_metrics(
     risk_average = weighted_risk_m / segment_distance if segment_distance else 0.0
     field_version = next((data.get("risk_field_version") for _, _, _, data in _iter_edges(graph)
                           if data.get("risk_field_version")), None)
+    mode = graph.graph.get("travel_mode", "drive")
+    settings = graph.graph.get("routing_settings", RoutingSettings())
+    speed = settings.walk_speed_kmh if mode == "walk" else settings.drive_speed_kmh
+    duration_s = (sum(segment["tiempo_min"] for segment in segments) * 60
+                  + connector_distance / (speed * 1000 / 3600))
+    traffic = {**graph.graph.get("traffic", {"enabled": False, "status": "not_requested"}),
+               "average_score": round(sum(s["traffic_score"] * s["distancia_metros"] for s in segments)
+                                      / segment_distance, 6) if segment_distance else 0,
+               "coverage_fraction": round(sum(s["traffic_coverage"] * s["distancia_metros"] for s in segments)
+                                          / segment_distance, 4) if segment_distance else 0,
+               "congested_segments": sum(s["traffic_state"] in {"SLOW", "TRAFFIC_JAM"} for s in segments),
+               "unknown_segments": sum(not s["traffic_known"] for s in segments) if mode == "drive" else 0}
+    traffic["enabled"] = bool(traffic["enabled"] and any(s["traffic_known"] for s in segments))
+    if traffic["status"] == "ok" and not traffic["enabled"]:
+        traffic["status"] = "no_route_coverage"
     return {
+        "mode": mode,
+        "risk_used_for_routing": graph.graph.get("risk_used_for_routing", True),
         "route": [
             {"lat": round(lat, 6), "lng": round(lng, 6)}
             for lat, lng in path_coords
         ],
         "distance_km": round(distance / 1000, 3),
-        "time_min": round(distance / (DEFAULT_SPEED_KMH * 1000 / 60), 1),
+        "distance_m": round(distance, 2),
+        "duration_s": round(duration_s, 1),
+        "time_min": round(duration_s / 60, 1),
+        "traffic": traffic,
+        "objective_cost": round(sum(normalized_edge_cost(s["distancia_metros"], s["riesgo_segmento_normalizado"],
+            s["traffic_score"], mode, settings, beta=graph.graph.get("objective_beta", settings.beta_risk),
+            normalization_m=graph.graph.get("distance_normalization_m")) for s in segments)
+            + normalized_edge_cost(connector_distance, 0, 0, mode, settings,
+                                   normalization_m=graph.graph.get("distance_normalization_m")), 8),
         "risk_total": round(risk_total, 6),
         "risk_score": round(risk_average, 6),
         "risk_average": round(risk_average, 6),
